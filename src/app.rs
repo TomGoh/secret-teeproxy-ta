@@ -1,4 +1,4 @@
-//! Session dispatcher and the single storage worker used by the GP adapter.
+//! Session dispatcher and the single storage worker.
 use crate::{
     relay::{self, Relay},
     store::{CredentialSnapshot, Persistence, StoreError, Vault},
@@ -6,12 +6,14 @@ use crate::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::sync::{
     Arc, Mutex, Weak,
     atomic::{AtomicBool, AtomicU8, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
 fn storage_error(retry: &'static str) -> StoreError {
     StoreError {
@@ -60,25 +62,79 @@ fn valid_request_body(body: &[u8], op: relay::Operation, mode: &Value) -> bool {
             .unwrap_or(matches!(op, relay::Operation::OllamaChat))
             == (mode == "sse" || mode == "ndjson")
 }
+type MutationTarget = (String, String);
+type PendingMutations = Arc<Mutex<HashSet<MutationTarget>>>;
+
+/// Acknowledged on the wire before a mutation can arrive. The storage message
+/// takes ownership before dispatch, so a lost connection or a timed-out caller
+/// cannot release it while a write could still commit.
+pub struct MutationReservation {
+    pending: PendingMutations,
+    target: MutationTarget,
+    operation_id: String,
+}
+
+impl Drop for MutationReservation {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.target);
+    }
+}
+
+fn mutation_target(metadata: &Value) -> Result<MutationTarget, StoreError> {
+    let namespace = metadata["namespace"]
+        .as_str()
+        .filter(|value| identifier(value));
+    let reference = metadata["credential_ref"]
+        .as_str()
+        .filter(|value| hex(value, 32));
+    namespace
+        .zip(reference)
+        .map(|(namespace, reference)| (namespace.to_owned(), reference.to_owned()))
+        .ok_or_else(|| StoreError {
+            status: E_WIRE_FORMAT,
+            detail: "invalid credential target",
+            retry: "none",
+        })
+}
+
+fn invalid_mutation() -> StoreError {
+    StoreError {
+        status: E_WIRE_FORMAT,
+        detail: "mutation does not match its intent",
+        retry: "none",
+    }
+}
+
+struct RequestFrame(Frame);
+
+impl Drop for RequestFrame {
+    fn drop(&mut self) {
+        if self.0.opcode == CREDENTIAL_PUT {
+            self.0.payload.zeroize();
+        }
+    }
+}
+
 enum StoreMessage {
-    Put(
-        Value,
-        Vec<u8>,
-        Arc<AtomicU8>,
-        mpsc::Sender<Result<Value, StoreError>>,
-    ),
+    Mutate {
+        opcode: u16,
+        metadata: Value,
+        key: Zeroizing<Vec<u8>>,
+        state: Arc<AtomicU8>,
+        reply: mpsc::Sender<Result<Value, StoreError>>,
+        reservation: MutationReservation,
+    },
     Query(Value, mpsc::Sender<Result<Value, StoreError>>),
-    Delete(
-        Value,
-        Arc<AtomicU8>,
-        mpsc::Sender<Result<Value, StoreError>>,
-    ),
     Snapshot(Value, mpsc::Sender<Result<CredentialSnapshot, StoreError>>),
 }
 #[derive(Clone)]
 pub struct StoreClient {
     tx: mpsc::SyncSender<StoreMessage>,
     busy: Arc<AtomicBool>,
+    pending: PendingMutations,
 }
 impl StoreClient {
     pub fn start<P, F>(factory: F, initialize: bool) -> Result<Self, String>
@@ -113,31 +169,30 @@ impl StoreClient {
                 };
                 loop {
                     match rx.recv_timeout(Duration::from_millis(250)) {
-                        Ok(StoreMessage::Put(meta, mut key, state, response)) => {
-                            if state
-                                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                                .is_err()
-                            {
-                                use zeroize::Zeroize;
-                                key.zeroize();
-                                continue;
-                            }
-                            let result = vault.put(&meta, &key);
-                            use zeroize::Zeroize;
-                            key.zeroize();
-                            worker_busy.store(false, Ordering::Release);
-                            let _ = response.send(result);
-                        }
-                        Ok(StoreMessage::Delete(meta, state, response)) => {
+                        Ok(StoreMessage::Mutate {
+                            opcode,
+                            metadata,
+                            key,
+                            state,
+                            reply,
+                            reservation,
+                        }) => {
                             if state
                                 .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
                                 .is_err()
                             {
                                 continue;
                             }
-                            let result = vault.delete(&meta);
+                            let result = if opcode == CREDENTIAL_PUT {
+                                vault.put(&metadata, &key)
+                            } else {
+                                vault.delete(&metadata)
+                            };
+                            // The commit and its authoritative readback have both settled.
+                            drop(key);
+                            drop(reservation);
                             worker_busy.store(false, Ordering::Release);
-                            let _ = response.send(result);
+                            let _ = reply.send(result);
                         }
                         Ok(StoreMessage::Query(meta, response)) => {
                             let result = vault.query(&meta);
@@ -168,9 +223,58 @@ impl StoreClient {
         ready_rx
             .recv_timeout(Duration::from_secs(30))
             .map_err(|_| "storage startup timeout")??;
-        Ok(Self { tx, busy })
+        Ok(Self {
+            tx,
+            busy,
+            pending: Arc::new(Mutex::new(HashSet::new())),
+        })
     }
-    fn mutation(&self, opcode: u16, meta: Value, key: Vec<u8>) -> Result<Value, StoreError> {
+
+    fn reserve(
+        &self,
+        target: MutationTarget,
+        operation_id: &str,
+    ) -> Result<MutationReservation, StoreError> {
+        if !hex(operation_id, 32) {
+            return Err(invalid_mutation());
+        }
+        let mut pending = self.pending.lock().map_err(|_| storage_error("none"))?;
+        if !pending.insert(target.clone()) {
+            return Err(StoreError {
+                status: E_BUSY,
+                detail: "credential mutation pending",
+                retry: "reconcile_management",
+            });
+        }
+        Ok(MutationReservation {
+            pending: self.pending.clone(),
+            target,
+            operation_id: operation_id.to_owned(),
+        })
+    }
+
+    fn mutation(
+        &self,
+        opcode: u16,
+        metadata: Value,
+        key: Zeroizing<Vec<u8>>,
+        reservation: Option<MutationReservation>,
+    ) -> Result<Value, StoreError> {
+        let target = mutation_target(&metadata)?;
+        let operation_id = metadata["operation_id"]
+            .as_str()
+            .ok_or_else(invalid_mutation)?;
+        let reservation = match reservation {
+            Some(reservation)
+                if Arc::ptr_eq(&reservation.pending, &self.pending)
+                    && reservation.target == target
+                    && reservation.operation_id == operation_id =>
+            {
+                reservation
+            }
+            Some(_) => return Err(invalid_mutation()),
+            None => self.reserve(target, operation_id)?,
+        };
         if self
             .busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -184,10 +288,13 @@ impl StoreClient {
         }
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(AtomicU8::new(0));
-        let message = if opcode == CREDENTIAL_PUT {
-            StoreMessage::Put(meta, key, state.clone(), tx)
-        } else {
-            StoreMessage::Delete(meta, state.clone(), tx)
+        let message = StoreMessage::Mutate {
+            opcode,
+            metadata,
+            key,
+            state: state.clone(),
+            reply: tx,
+            reservation,
         };
         if self.tx.try_send(message).is_err() {
             self.busy.store(false, Ordering::Release);
@@ -218,10 +325,22 @@ impl StoreClient {
         }
     }
     fn query(&self, meta: Value) -> Result<Value, StoreError> {
+        let target = mutation_target(&meta)?;
         let (tx, rx) = mpsc::channel();
+        let pending = self.pending.lock().map_err(|_| storage_error("none"))?;
+        if pending.contains(&target) {
+            return Err(StoreError {
+                status: E_BUSY,
+                detail: "credential mutation pending",
+                retry: "reconcile_management",
+            });
+        }
+        // Enqueue under the same lock that admits mutations. A newly admitted
+        // mutation can only enter the single storage queue after this query.
         if self.tx.try_send(StoreMessage::Query(meta, tx)).is_err() {
             return Err(storage_error("none"));
         }
+        drop(pending);
         rx.recv_timeout(Duration::from_millis(2000))
             .map_err(|_| storage_error("none"))?
     }
@@ -400,7 +519,34 @@ impl App {
         }
     }
     pub fn exchange(&self, bytes: &[u8], session: &mut Session) -> Result<Vec<u8>, WireError> {
-        let frame = Frame::decode_request(bytes)?;
+        self.exchange_reserved(bytes, session, None)
+    }
+
+    pub fn reserve_mutation(
+        &self,
+        session: &Session,
+        namespace: &str,
+        reference: &str,
+        operation_id: &str,
+    ) -> Result<MutationReservation, StoreError> {
+        if session.role.as_deref() != Some("management")
+            || !identifier(namespace)
+            || !hex(reference, 32)
+        {
+            return Err(invalid_mutation());
+        }
+        self.store
+            .reserve((namespace.to_owned(), reference.to_owned()), operation_id)
+    }
+
+    pub fn exchange_reserved(
+        &self,
+        bytes: &[u8],
+        session: &mut Session,
+        reservation: Option<MutationReservation>,
+    ) -> Result<Vec<u8>, WireError> {
+        let mut request = RequestFrame(Frame::decode_request(bytes)?);
+        let frame = &mut request.0;
         let validation = validate_request_metadata(&frame);
         if let Err(e) = validation {
             return self.reply(
@@ -537,8 +683,12 @@ impl App {
             let result = if frame.opcode == CREDENTIAL_QUERY {
                 self.store.query(frame.metadata.clone())
             } else {
-                self.store
-                    .mutation(frame.opcode, frame.metadata.clone(), frame.payload.clone())
+                self.store.mutation(
+                    frame.opcode,
+                    frame.metadata.clone(),
+                    Zeroizing::new(std::mem::take(&mut frame.payload)),
+                    reservation,
+                )
             };
             return match result {
                 Ok(value) => self.reply(
@@ -1129,6 +1279,106 @@ mod tests {
     }
 
     #[test]
+    fn declared_write_blocks_only_its_target_until_dispatched_or_dropped() {
+        let app = app();
+        let target = json!({"namespace": "test", "credential_ref": "1".repeat(32)});
+        let other = json!({"namespace": "test", "credential_ref": "2".repeat(32)});
+        let reservation = app
+            .store
+            .reserve(mutation_target(&target).unwrap(), &"3".repeat(32))
+            .unwrap();
+        assert_eq!(app.store.query(target.clone()).unwrap_err().status, E_BUSY);
+        assert_eq!(app.store.query(other).unwrap()["state"], "absent");
+        assert!(
+            app.store
+                .reserve(mutation_target(&target).unwrap(), &"4".repeat(32))
+                .is_err()
+        );
+        drop(reservation);
+        assert_eq!(app.store.query(target).unwrap()["state"], "absent");
+    }
+
+    #[test]
+    fn queued_commit_keeps_its_query_fence_after_caller_timeout() {
+        struct PausedCommit {
+            snapshot: Option<Vec<u8>>,
+            entered: mpsc::Sender<()>,
+            resume: mpsc::Receiver<()>,
+        }
+        impl Persistence for PausedCommit {
+            fn load(&mut self) -> Result<Option<Vec<u8>>, String> {
+                Ok(self.snapshot.clone())
+            }
+            fn commit(&mut self, bytes: &[u8]) -> Result<(), String> {
+                if self.snapshot.is_some() {
+                    self.entered.send(()).map_err(|error| error.to_string())?;
+                    self.resume.recv().map_err(|error| error.to_string())?;
+                }
+                self.snapshot = Some(bytes.to_vec());
+                Ok(())
+            }
+        }
+        let (entered, wait_for_commit) = mpsc::channel();
+        let (resume, wait_for_resume) = mpsc::channel();
+        let store = StoreClient::start(
+            move || {
+                Ok((
+                    PausedCommit {
+                        snapshot: None,
+                        entered,
+                        resume: wait_for_resume,
+                    },
+                    [7; 16],
+                ))
+            },
+            true,
+        )
+        .unwrap();
+        let operation_id = "2".repeat(32);
+        let metadata = json!({
+            "namespace": "test", "credential_ref": "1".repeat(32), "operation_id": operation_id,
+            "profile_id": "deepseek-prod-v1", "expected_version": "0"
+        });
+        let reservation = store
+            .reserve(mutation_target(&metadata).unwrap(), &operation_id)
+            .unwrap();
+        let caller = {
+            let store = store.clone();
+            let metadata = metadata.clone();
+            std::thread::spawn(move || {
+                store.mutation(
+                    CREDENTIAL_PUT,
+                    metadata,
+                    Zeroizing::new(b"synthetic-key".to_vec()),
+                    Some(reservation),
+                )
+            })
+        };
+        wait_for_commit
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            caller.join().unwrap().unwrap_err().retry,
+            "reconcile_management"
+        );
+        assert_eq!(store.query(metadata.clone()).unwrap_err().status, E_BUSY);
+        resume.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let committed = loop {
+            match store.query(metadata.clone()) {
+                Ok(result) => break result,
+                Err(error) if error.status == E_BUSY && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("query did not recover after settlement: {error}"),
+            }
+        };
+        assert_eq!(committed["state"], "live");
+        assert_eq!(committed["receipt"]["operation_id"], operation_id);
+        assert_eq!(committed["version"], "1");
+    }
+
+    #[test]
     fn keyless_rebind_frame_preserves_key_and_business_guards() {
         let app = app();
         let context = app.open_session().unwrap();
@@ -1224,8 +1474,14 @@ mod tests {
         provision(&app);
         hold.store(true, Ordering::Release);
         let writer = app.store.clone();
-        let write = std::thread::spawn(move || writer.mutation(CREDENTIAL_PUT,
-            json!({"namespace":"test","credential_ref":"4".repeat(32),"operation_id":"5".repeat(32),"profile_id":"deepseek-prod-v1","expected_version":"0"}), b"fake-other-key".to_vec()));
+        let write = std::thread::spawn(move || {
+            writer.mutation(
+                CREDENTIAL_PUT,
+                json!({"namespace":"test","credential_ref":"4".repeat(32),"operation_id":"5".repeat(32),"profile_id":"deepseek-prod-v1","expected_version":"0"}),
+                Zeroizing::new(b"fake-other-key".to_vec()),
+                None,
+            )
+        });
         let setup_deadline = Instant::now() + Duration::from_secs(2);
         while !entered.load(Ordering::Acquire) {
             assert!(Instant::now() < setup_deadline);
