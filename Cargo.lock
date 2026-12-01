@@ -1238,6 +1238,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "secret-teeproxy-protocol"
+version = "1.0.0"
+source = "git+https://gitee.com/jose47/xtee-apps.git?rev=169cdab89b1e77f1d611bca84cbfcc608145d6c2#169cdab89b1e77f1d611bca84cbfcc608145d6c2"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "secret-teeproxy-ta"
 version = "0.1.0"
 dependencies = [
@@ -1247,6 +1256,7 @@ dependencies = [
  "rcgen",
  "rust-libutee",
  "rustls",
+ "secret-teeproxy-protocol",
  "serde",
  "serde_json",
  "sha2",

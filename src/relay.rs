@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroize;
 
@@ -22,12 +21,7 @@ const IO_CHUNK: usize = 4096;
 #[cfg(test)]
 const HOST: &str = "api.deepseek.com";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Header {
-    pub name: String,
-    pub value: String,
-}
+pub use secret_teeproxy_protocol::Header;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
