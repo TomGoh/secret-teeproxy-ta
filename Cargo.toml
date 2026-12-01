@@ -20,10 +20,17 @@ syn = "2"
 
 [features]
 default = []
-tee = ["dep:buddy_system_allocator", "dep:xtee-utee", "dep:rust_libutee", "dep:xtee-utee-build"]
+tee = [
+    "dep:buddy_system_allocator",
+    "dep:rust-libtipc",
+    "dep:rust_libutee",
+    "dep:secret-teeproxy-tipc",
+    "dep:xtee-utee-build",
+]
 
 [dependencies]
 secret-teeproxy-protocol = { git = "https://gitee.com/jose47/xtee-apps.git", rev = "169cdab89b1e77f1d611bca84cbfcc608145d6c2" }
+secret-teeproxy-tipc = { git = "https://gitee.com/jose47/xtee-apps.git", rev = "169cdab89b1e77f1d611bca84cbfcc608145d6c2", optional = true }
 buddy_system_allocator = { version = "=0.10.0", default-features = false, features = ["use_spin"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -35,7 +42,7 @@ webpki-roots = "1"
 libc = "0.2"
 zeroize = "1"
 url = "=2.5.4"
-xtee-utee = { path = "vendor/xtee-utee", optional = true }
+rust-libtipc = { version = "=0.3.1", optional = true }
 rust_libutee = { package = "rust-libutee", path = "vendor/rust-libutee", default-features = false, features = ["xtee-panic-notify"], optional = true }
 
 [build-dependencies]

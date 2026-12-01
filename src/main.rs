@@ -1,202 +1,162 @@
 mod ta_heap;
+mod tipc;
+mod tipc_io;
 
 use secret_teeproxy_ta::{
-    app::{App, Session, StoreClient},
+    app::{App, StoreClient},
     gp::GpPersistence,
     store::Vault,
-    wire,
 };
-use std::sync::{Arc, Mutex};
-use xtee_utee::ta_manager::{TAManager, TrustedApplication};
-use xtee_utee::{ParamType, Parameters};
-use zeroize::Zeroizing;
+use std::{
+    fs::{self, OpenOptions},
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    thread,
+};
 
-struct SecretTa {
-    app: Arc<App>,
+const FRESH_VOLUME_PROOF: &str = "/tmp/lsp-fresh-volume.ready";
+const FRESH_VOLUME_CONTENTS: &[u8] = b"vdc-zero-formatted\n";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    ServeTipc,
+    VerifyExistingVault,
+    InitializeFreshVault,
 }
-impl TrustedApplication for SecretTa {
-    const IS_SINGLE_INSTANCE: bool = true;
-    const IS_MULTI_SESSION: bool = true;
-    const IS_INSTANCE_KEEP_ALIVE: bool = true;
-    type SessionContext = Arc<Mutex<Session>>;
-    fn create(&self) -> xtee_utee::error::Result<()> {
-        Ok(())
-    }
-    fn destroy(&self) -> xtee_utee::error::Result<()> {
-        Ok(())
-    }
-    fn open_session(&self, _: &mut Parameters) -> xtee_utee::error::Result<Self::SessionContext> {
-        self.app
-            .open_session()
-            .map_err(|_| xtee_utee::error::Error::Busy)
-    }
-    fn close_session(&self, ctx: &mut Self::SessionContext) -> xtee_utee::error::Result<()> {
-        let mut session = ctx.lock().map_err(|_| xtee_utee::error::Error::Generic)?;
-        self.app.close_session(&mut session);
-        Ok(())
-    }
-    fn invoke_command(
-        &self,
-        cmd: u32,
-        params: &mut Parameters,
-        ctx: &mut Self::SessionContext,
-    ) -> xtee_utee::error::Result<()> {
-        // GP input-only bytes are consumed locally and must not be echoed in
-        // responses. Taking ownership before validation covers every return path.
-        let input = Zeroizing::new(std::mem::take(&mut params.0.param.data));
-        if cmd != wire::CMD_EXCHANGE
-            || params.0.param_type != ParamType::MemrefInput
-            || params.1.param_type != ParamType::MemrefOutput
-            || params.2.param_type != ParamType::ValueOutput
-            || params.3.param_type != ParamType::None
-        {
-            eprintln!(
-                "LSP GP parameter rejection cmd={cmd:#010x} types={:#x},{:#x},{:#x},{:#x}",
-                params.0.param_type as u32,
-                params.1.param_type as u32,
-                params.2.param_type as u32,
-                params.3.param_type as u32,
-            );
-            return Err(xtee_utee::error::Error::BadParameters);
+
+impl Mode {
+    fn parse(first: Option<&str>, extra: bool, manager_spawn: bool) -> Result<Self, String> {
+        if extra || manager_spawn {
+            return Err("LSP_TIPC_MODE_REJECTED".into());
         }
-        params.1.param.data.clear();
-        if params.1.param.values.a < wire::OUTPUT_FRAME_MAX as u32 {
-            params.2.param.values.a = wire::E_OUTPUT_CAPACITY;
-            params.2.param.values.b = wire::OUTPUT_FRAME_MAX as u32;
-            return Ok(());
+        match first {
+            Some("--serve-tipc") => Ok(Self::ServeTipc),
+            Some("--verify-existing-vault") => Ok(Self::VerifyExistingVault),
+            Some("--initialize-fresh-vault") => Ok(Self::InitializeFreshVault),
+            _ => Err("LSP_TIPC_MODE_REQUIRED".into()),
         }
-        let mut session = ctx.lock().map_err(|_| xtee_utee::error::Error::Generic)?;
-        let reply = self
-            .app
-            .exchange(&input, &mut session)
-            .map_err(|error| {
-                let opcode = input.get(8..10).map(|bytes| {
-                    u16::from_le_bytes([bytes[0], bytes[1]])
-                });
-                eprintln!(
-                    "LSP GP exchange rejection status={:#010x} detail={} input_len={} opcode={opcode:?}",
-                    error.status,
-                    error.detail,
-                    input.len(),
-                );
-                xtee_utee::error::Error::BadParameters
-            })?;
-        params.2.param.values.a = u32::from_le_bytes(
-            reply[48..52]
-                .try_into()
-                .map_err(|_| xtee_utee::error::Error::Generic)?,
-        );
-        params.2.param.values.b = reply.len() as u32;
-        params.1.param.data = reply;
-        Ok(())
     }
+}
+
+fn claim_fresh_volume() -> Result<(), String> {
+    let mounts = fs::read_to_string("/proc/mounts").map_err(|error| error.to_string())?;
+    let mounted = |path| {
+        mounts.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some("/dev/vdc")
+                && fields.next() == Some(path)
+                && fields.next() == Some("ext4")
+                && fields
+                    .next()
+                    .is_some_and(|flags| flags.split(',').any(|flag| flag == "rw"))
+        })
+    };
+    let source = fs::metadata("/data/gp-reefs").map_err(|error| error.to_string())?;
+    let target = fs::metadata("/tee").map_err(|error| error.to_string())?;
+    if !mounted("/data") || !mounted("/tee") || source.ino() != target.ino() {
+        return Err("LSP_FRESH_VOLUME_MOUNT_MISMATCH".into());
+    }
+
+    let mut proof = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(FRESH_VOLUME_PROOF)
+        .map_err(|_| "LSP_FRESH_VOLUME_PROOF_REQUIRED".to_owned())?;
+    let metadata = proof.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o777 != 0o600
+        || metadata.len() != FRESH_VOLUME_CONTENTS.len() as u64
+    {
+        return Err("LSP_FRESH_VOLUME_PROOF_INVALID".into());
+    }
+    let mut contents = [0; FRESH_VOLUME_CONTENTS.len()];
+    proof
+        .read_exact(&mut contents)
+        .map_err(|error| error.to_string())?;
+    if contents != FRESH_VOLUME_CONTENTS {
+        return Err("LSP_FRESH_VOLUME_PROOF_INVALID".into());
+    }
+    fs::remove_file(FRESH_VOLUME_PROOF).map_err(|error| error.to_string())
 }
 
 fn run() -> Result<(), String> {
-    let ensure_initialized = std::env::args().any(|arg| arg == "--ensure-vault-initialized");
-    if ensure_initialized {
-        if std::env::args().any(|arg| arg == "--initialize-vault") {
-            return Err("LSP_VAULT_ARGUMENTS_INVALID".into());
-        }
-        return std::thread::Builder::new()
-            .name("lsp-ensure-vault".into())
-            .spawn(|| {
-                let outcome = GpPersistence::ensure_initialized()?;
-                println!("LSP_VAULT_READY result={}", outcome.code());
-                Ok(())
-            })
-            .map_err(|_| "LSP_VAULT_ENSURE_FAILED".to_string())?
-            .join()
-            .map_err(|_| "LSP_VAULT_ENSURE_FAILED".to_string())?
-            .map_err(|_: String| "LSP_VAULT_ENSURE_FAILED".to_string());
+    let mut args = std::env::args().skip(1);
+    let first = args.next();
+    let mode = Mode::parse(
+        first.as_deref(),
+        args.next().is_some(),
+        std::env::var_os("XTEE_TA_INSTANCE_ID").is_some(),
+    )?;
+    if mode == Mode::ServeTipc {
+        let store = StoreClient::start(
+            || {
+                let persistence = GpPersistence::open(false)?;
+                let id = persistence.vault_id();
+                Ok((persistence, id))
+            },
+            false,
+        )?;
+        println!("LSP_VAULT_READY result=ALREADY_READY");
+        return tipc::run(App::new(store)).map_err(|error| error.to_string());
     }
-    if std::env::args().any(|s| s == "--initialize-vault") {
-        return std::thread::Builder::new()
-            .name("lsp-initialize".into())
-            .spawn(|| {
+    thread::Builder::new()
+        .name("lsp-vault-verify".into())
+        .spawn(move || {
+            if mode == Mode::InitializeFreshVault {
+                // Only the trusted first-format helper can grant this
+                // single-use boot-local proof after checking the whole disk.
+                claim_fresh_volume()?;
                 let persistence = GpPersistence::open(true)?;
                 let id = persistence.vault_id();
-                let vault = Vault::initialize(persistence, id).map_err(|e| e.to_string())?;
-                drop(vault);
-                println!("LSP vault initialization complete");
-                Ok(())
-            })
-            .map_err(|e| e.to_string())?
-            .join()
-            .map_err(|_| "storage initialization thread failed".to_string())?;
-    }
-    let store = StoreClient::start(
-        || {
-            let persistence = GpPersistence::open(false)?;
-            let id = persistence.vault_id();
-            Ok((persistence, id))
-        },
-        false,
-    )?;
-    let app = App::new(store);
-    let mut manager = TAManager::new(SecretTa { app }, wire::TA_UUID);
-    manager.run_ta().map_err(|e| e.to_string())
+                drop(Vault::initialize(persistence, id).map_err(|error| error.to_string())?);
+                println!("LSP_VAULT_READY result=INITIALIZED");
+            } else {
+                drop(
+                    Vault::from_storage(GpPersistence::open(false)?)
+                        .map_err(|error| error.to_string())?,
+                );
+                println!("LSP_VAULT_READY result=ALREADY_READY");
+            }
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?
+        .join()
+        .map_err(|_| "LSP_VAULT_VERIFICATION_THREAD_FAILED".to_owned())?
 }
+
 fn main() {
-    xtee_utee::logger::init_with_trace_level(2);
     if let Err(error) = run() {
         eprintln!("LSP startup failed: {error}");
         std::process::exit(1);
     }
 }
 
+// rust-libutee invokes this hook before its fallback spin on a fatal GP API
+// error. The TIPC supervisor owns process restart and the next vault readback.
+#[unsafe(no_mangle)]
+pub extern "C" fn xtee_ta_panic_notify(_panic_code: u32) {
+    std::process::exit(1);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use secret_teeproxy_ta::store::Persistence;
-    use serde_json::json;
-
-    #[derive(Default)]
-    struct Memory(Option<Vec<u8>>);
-    impl Persistence for Memory {
-        fn load(&mut self) -> Result<Option<Vec<u8>>, String> { Ok(self.0.clone()) }
-        fn commit(&mut self, bytes: &[u8]) -> Result<(), String> {
-            self.0 = Some(bytes.to_vec());
-            Ok(())
-        }
-    }
+    use super::Mode;
 
     #[test]
-    fn gp_input_only_is_consumed_before_success_capacity_and_error_returns() {
-        let app = App::new(StoreClient::start(|| Ok((Memory::default(), [7; 16])), true).unwrap());
-        let ta = SecretTa { app };
-        let hello = wire::Frame {
-            opcode: wire::HELLO,
-            request_id: [0; 16],
-            call_seq: 1,
-            status: wire::OK,
-            metadata: json!({"role":"request","supported_versions":[{"major":1,"minor":0}]}),
-            payload: Vec::new(),
-        }.encode_request().unwrap();
-        for (command, capacity, input, expected_success) in [
-            (wire::CMD_EXCHANGE, wire::OUTPUT_FRAME_MAX, hello, true),
-            (wire::CMD_EXCHANGE, 1, vec![0xa5; wire::INPUT_FRAME_MAX], true),
-            (wire::CMD_EXCHANGE, wire::OUTPUT_FRAME_MAX, vec![0xa5; wire::INPUT_FRAME_MAX], false),
-            (0, wire::OUTPUT_FRAME_MAX, vec![0xa5; wire::INPUT_FRAME_MAX], false),
+    fn legacy_or_ambiguous_arguments_cannot_select_a_vault_mode() {
+        for mode in [
+            "--serve-tipc",
+            "--verify-existing-vault",
+            "--initialize-fresh-vault",
         ] {
-            let mut parameters = Parameters::default();
-            parameters.0.param_type = ParamType::MemrefInput;
-            parameters.0.param.data = input;
-            parameters.0.param.values.a = 17;
-            parameters.0.param.values.b = 19;
-            parameters.1.param_type = ParamType::MemrefOutput;
-            parameters.1.param.values.a = capacity as u32;
-            parameters.2.param_type = ParamType::ValueOutput;
-            let mut context = ta.app.open_session().unwrap();
-            let result = ta.invoke_command(command, &mut parameters, &mut context);
-            assert_eq!(result.is_ok(), expected_success);
-            assert!(parameters.0.param.data.is_empty());
-            assert_eq!(parameters.0.param_type, ParamType::MemrefInput);
-            assert_eq!(parameters.0.param.values.a, 17);
-            assert_eq!(parameters.0.param.values.b, 19);
-            assert!(parameters.1.param.data.len() <= wire::OUTPUT_FRAME_MAX);
-            assert_eq!(parameters.1.param.values.a, capacity as u32);
+            assert!(Mode::parse(Some(mode), false, false).is_ok());
+            assert!(Mode::parse(Some(mode), false, true).is_err());
+            assert!(Mode::parse(Some(mode), true, false).is_err());
         }
+        assert!(Mode::parse(None, false, false).is_err());
+        assert!(Mode::parse(Some("--ensure-vault-initialized"), false, false).is_err());
     }
 }
+
 include!(concat!(env!("OUT_DIR"), "/user_ta_header.rs"));
